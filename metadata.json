@@ -1,0 +1,8 @@
+{
+  "name": "TELEMED Ecuador",
+  "description": "Plataforma de telemedicina piloto para el Sur de Quito. Conexión pacientes-médicos, gestión de citas, pagos bancarios y recetas electrónicas.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
