@@ -2,6 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import { User, UserRole, Appointment, AppointmentType, AppointmentStatus, Prescription, DeliveryStatus, BANKS_LIST, DOCTORS_POOL } from './types';
 import { analyzeSymptoms, chatWithSupport } from './services/geminiService';
 import { VideoRoom } from './components/VideoRoom';
+import emailjs from '@emailjs/browser';
+import { jsPDF } from 'jspdf';
+
+// --- CONFIGURACIÓN DE SERVICIOS ---
+// NOTA: Estas constantes ahora sirven como valores por defecto o fallback.
+// La configuración real se leerá preferiblemente desde localStorage (configurada en el Admin Panel).
+const DEFAULT_EMAILJS_SERVICE_ID = 'TU_SERVICE_ID'; 
+const DEFAULT_EMAILJS_TEMPLATE_ID = 'TU_TEMPLATE_ID'; 
+const DEFAULT_EMAILJS_PUBLIC_KEY = 'TU_PUBLIC_KEY'; 
 
 // --- Helper Components ---
 
@@ -10,6 +19,80 @@ const LoadingSpinner = () => (
     <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-medical-600"></div>
   </div>
 );
+
+// PROCESSING OVERLAY (New)
+const ProcessingOverlay = ({ status }: { status: string }) => (
+  <div className="fixed inset-0 bg-black/80 z-[60] flex flex-col items-center justify-center text-white animate-fade-in">
+    <div className="w-16 h-16 border-4 border-medical-500 border-t-transparent rounded-full animate-spin mb-6"></div>
+    <h3 className="text-xl font-bold tracking-wider mb-2">TELEMED SYSTEM</h3>
+    <p className="text-medical-200 animate-pulse">{status}</p>
+  </div>
+);
+
+// TOAST NOTIFICATION COMPONENT
+const NotificationToast = ({ message, type, onClose }: { message: string, type: 'success' | 'info' | 'email' | 'warning', onClose: () => void }) => {
+  useEffect(() => {
+    const timer = setTimeout(onClose, 6000);
+    return () => clearTimeout(timer);
+  }, [onClose]);
+
+  let icon = <i className="fas fa-bell"></i>;
+  let bgClass = 'bg-blue-600';
+  let title = 'Notificación';
+
+  if (type === 'success') {
+    icon = <i className="fab fa-whatsapp"></i>;
+    bgClass = 'bg-[#25D366]';
+    title = 'WhatsApp Enviado';
+  } else if (type === 'email') {
+    icon = <i className="fas fa-envelope"></i>;
+    bgClass = 'bg-slate-800';
+    title = 'Correo Enviado';
+  } else if (type === 'warning') {
+    icon = <i className="fas fa-exclamation-triangle"></i>;
+    bgClass = 'bg-orange-500';
+    title = 'Atención';
+  }
+
+  return (
+    <div className={`fixed top-20 right-5 z-[100] p-4 rounded-lg shadow-2xl flex items-center gap-3 animate-slide-in-right ${bgClass} text-white min-w-[300px]`}>
+      <div className="text-2xl">{icon}</div>
+      <div>
+        <h4 className="font-bold text-sm">{title}</h4>
+        <p className="text-xs opacity-90">{message}</p>
+      </div>
+      <button onClick={onClose} className="ml-2 hover:text-slate-200"><i className="fas fa-times"></i></button>
+    </div>
+  );
+};
+
+// APPOINTMENT REMINDER BANNER
+const AppointmentReminder = ({ appointment }: { appointment: Appointment }) => {
+  if (!appointment) return null;
+  
+  return (
+    <div className="bg-amber-50 border-l-4 border-amber-500 p-4 rounded-r-lg shadow-sm mb-6 flex flex-col md:flex-row justify-between items-center gap-4 animate-pulse-slow">
+      <div className="flex items-center gap-3">
+         <div className="bg-amber-100 p-2 rounded-full text-amber-600">
+           <i className="fas fa-clock text-xl"></i>
+         </div>
+         <div>
+           <h4 className="font-bold text-amber-900">Recordatorio de Cita Pendiente</h4>
+           <p className="text-sm text-amber-800">Tienes una consulta con <span className="font-bold">{appointment.doctorName}</span> programada para hoy a las <span className="font-bold">{appointment.timeSlot}</span>.</p>
+           <p className="text-xs text-amber-600 mt-1"><i className="fas fa-link mr-1"></i> El enlace de Teams fue enviado a tu WhatsApp.</p>
+         </div>
+      </div>
+      <a 
+        href={appointment.teamsLink} 
+        target="_blank" 
+        rel="noreferrer"
+        className="whitespace-nowrap bg-amber-600 text-white px-5 py-2 rounded-lg font-bold hover:bg-amber-700 transition shadow-md flex items-center gap-2"
+      >
+        <i className="fas fa-video"></i> Unirse Ahora
+      </a>
+    </div>
+  );
+};
 
 const PharmacyTracker = ({ status }: { status: DeliveryStatus }) => {
   const steps = [DeliveryStatus.RECEIVED, DeliveryStatus.PREPARING, DeliveryStatus.SHIPPING, DeliveryStatus.DELIVERED];
@@ -178,7 +261,7 @@ const HomeChatbot = () => {
               <div className="bg-white/20 p-1.5 rounded-full"><i className="fas fa-robot text-sm"></i></div>
               <div>
                 <h3 className="font-bold text-sm">Asistente TELEMED</h3>
-                <p className="text-[10px] text-medical-100 flex items-center gap-1"><span className="w-1.5 h-1.5 bg-green-400 rounded-full animate-pulse"></span> En línea</p>
+                <p className="text-xs text-medical-100 flex items-center gap-1"><span className="w-1.5 h-1.5 bg-green-400 rounded-full animate-pulse"></span> En línea</p>
               </div>
             </div>
             <button onClick={() => setIsOpen(false)} className="hover:text-medical-200"><i className="fas fa-times"></i></button>
@@ -271,6 +354,11 @@ function App() {
   // --- App Feature State ---
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [showVideoForId, setShowVideoForId] = useState<string | null>(null);
+  
+  // Notification State
+  const [notification, setNotification] = useState<{msg: string, type: 'success'|'info'|'email'|'warning'} | null>(null);
+  // Processing Overlay State
+  const [isProcessing, setIsProcessing] = useState<string | null>(null);
 
   // Booking State
   const [bookingStep, setBookingStep] = useState(1);
@@ -282,6 +370,9 @@ function App() {
   const [symptoms, setSymptoms] = useState('');
   const [aiAnalysis, setAiAnalysis] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  
+  // New State for WhatsApp Demo
+  const [lastBookedAppt, setLastBookedAppt] = useState<Appointment | null>(null);
 
   // Doctor Action State (Dashboard fallback)
   const [prescribingForId, setPrescribingForId] = useState<string | null>(null);
@@ -289,6 +380,13 @@ function App() {
   const [prescriptionDose, setPrescriptionDose] = useState('');
   const [prescriptionNotes, setPrescriptionNotes] = useState('');
   const [prescriptionPrice, setPrescriptionPrice] = useState('');
+
+  // --- EMAIL CONFIG STATE (ADMIN) ---
+  const [emailConfig, setEmailConfig] = useState({
+    serviceId: '',
+    templateId: '',
+    publicKey: ''
+  });
 
   // --- Initialization / Persistence ---
   useEffect(() => {
@@ -310,6 +408,21 @@ function App() {
     } catch (e) {
       console.error("Error loading appointments from DB", e);
     }
+
+    // Load Email Config
+    try {
+      const savedConfig = localStorage.getItem('EMAILJS_CONFIG');
+      if (savedConfig) {
+        const parsed = JSON.parse(savedConfig);
+        setEmailConfig(parsed);
+        // Init if public key exists
+        if (parsed.publicKey) {
+          emailjs.init(parsed.publicKey);
+        }
+      }
+    } catch (e) {
+      console.error("Error loading email config", e);
+    }
   }, []);
 
   // Update "Database" when data changes
@@ -322,6 +435,108 @@ function App() {
   const updateAppointments = (newAppts: Appointment[]) => {
     setAppointments(newAppts);
     localStorage.setItem('TELEMED_APPTS', JSON.stringify(newAppts));
+  };
+
+  const saveEmailConfig = (newConfig: typeof emailConfig) => {
+    setEmailConfig(newConfig);
+    localStorage.setItem('EMAILJS_CONFIG', JSON.stringify(newConfig));
+    if (newConfig.publicKey) {
+      emailjs.init(newConfig.publicKey);
+      setNotification({ msg: 'Configuración de EmailJS guardada y activada.', type: 'success' });
+    }
+  };
+
+  // --- PDF GENERATOR (Real Receipt) ---
+  const generatePDFReceipt = (appt: Appointment) => {
+    const doc = new jsPDF();
+    
+    // Header (Logo simulation)
+    doc.setFillColor(14, 165, 233); // Medical Blue
+    doc.rect(0, 0, 210, 30, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFontSize(22);
+    doc.setFont("helvetica", "bold");
+    doc.text("TELEMED ECUADOR", 105, 20, { align: "center" });
+    
+    // Title
+    doc.setTextColor(40, 40, 40);
+    doc.setFontSize(16);
+    doc.text("COMPROBANTE DE PAGO ELECTRÓNICO", 105, 50, { align: "center" });
+    
+    // Transaction Details
+    doc.setFontSize(12);
+    doc.setFont("helvetica", "normal");
+    
+    const startY = 70;
+    const lineHeight = 10;
+    
+    doc.text(`ID Transacción: ${appt.id}`, 20, startY);
+    doc.text(`Fecha de Emisión: ${new Date().toLocaleDateString()}`, 20, startY + lineHeight);
+    doc.text(`Paciente: ${appt.patientName}`, 20, startY + lineHeight * 2);
+    doc.text(`Cédula: ${currentUser?.cedula || 'N/A'}`, 20, startY + lineHeight * 3);
+    
+    doc.setDrawColor(200, 200, 200);
+    doc.line(20, startY + lineHeight * 4, 190, startY + lineHeight * 4);
+    
+    // Service Details
+    doc.setFont("helvetica", "bold");
+    doc.text("Detalle del Servicio:", 20, startY + lineHeight * 5 + 5);
+    doc.setFont("helvetica", "normal");
+    
+    doc.text(`Servicio: ${appt.type === AppointmentType.GENERAL ? 'Consulta Medicina General' : 'Consulta Especialidad'}`, 20, startY + lineHeight * 6 + 5);
+    doc.text(`Médico Asignado: ${appt.doctorName}`, 20, startY + lineHeight * 7 + 5);
+    doc.text(`Fecha Cita: ${appt.date}`, 20, startY + lineHeight * 8 + 5);
+    doc.text(`Hora: ${appt.timeSlot}`, 20, startY + lineHeight * 9 + 5);
+    
+    // Total
+    doc.setFontSize(16);
+    doc.setFont("helvetica", "bold");
+    doc.text(`TOTAL PAGADO: $${appt.price.toFixed(2)} USD`, 190, startY + lineHeight * 11, { align: "right" });
+    
+    // Footer
+    doc.setFontSize(10);
+    doc.setFont("helvetica", "italic");
+    doc.setTextColor(100, 100, 100);
+    doc.text("Este documento tiene validez como comprobante de reserva en la plataforma TELEMED.", 105, 280, { align: "center" });
+    doc.text("Sur de Quito - Ecuador", 105, 285, { align: "center" });
+    
+    doc.save(`Recibo_TELEMED_${appt.id}.pdf`);
+  };
+
+  // --- REAL EMAIL SENDER ---
+  const sendRealEmail = (appt: Appointment) => {
+     // 1. Try to use stored config
+     const serviceId = emailConfig.serviceId || DEFAULT_EMAILJS_SERVICE_ID;
+     const templateId = emailConfig.templateId || DEFAULT_EMAILJS_TEMPLATE_ID;
+     const publicKey = emailConfig.publicKey || DEFAULT_EMAILJS_PUBLIC_KEY;
+
+     // 2. Validate
+     if (serviceId === 'TU_SERVICE_ID' || !publicKey) {
+         setNotification({ 
+             msg: '⚠️ Correo NO enviado: Falta configurar EmailJS en el Panel Admin.', 
+             type: 'warning' 
+         });
+         return;
+     }
+
+     const templateParams = {
+        to_name: appt.patientName,
+        to_email: currentUser?.email,
+        doctor_name: appt.doctorName,
+        date: appt.date,
+        time: appt.timeSlot,
+        link: appt.teamsLink,
+        price: appt.price
+     };
+
+     emailjs.send(serviceId, templateId, templateParams)
+        .then((response) => {
+           console.log('SUCCESS EMAIL!', response.status, response.text);
+           setNotification({ msg: `📧 Correo de confirmación enviado exitosamente a ${currentUser?.email}`, type: 'email' });
+        }, (err) => {
+           console.log('FAILED EMAIL...', err);
+           setNotification({ msg: 'Error enviando correo. Verifique credenciales.', type: 'warning' });
+        });
   };
 
   // --- Report Generation (CSV) ---
@@ -474,6 +689,7 @@ function App() {
             email: 'demo@telemed.ec',
             role: loginRole,
             cedula: '1799999999',
+            phone: '0991234567',
             specialty: loginRole === UserRole.DOCTOR ? 'Medicina General' : undefined,
             senescytCode: loginRole === UserRole.DOCTOR ? '1000-TEST' : undefined,
             avatarUrl: `https://ui-avatars.com/api/?name=${loginRole === UserRole.PATIENT ? 'Demo' : 'Dr'}&background=0ea5e9&color=fff`
@@ -511,32 +727,83 @@ function App() {
     }
 
     const hour = parseInt(selectedTime.split(':')[0]);
-    // If we have registered doctors in DB, use them? For this pilot demo, we use the Fixed POOL for reliability
     const assignedDoctor = getDoctorForTime(hour); 
     const price = selectedType === AppointmentType.GENERAL ? 25 : 35;
+    const userPhone = currentUser?.phone || '0999999999';
+    const userEmail = currentUser?.email || 'usuario@email.com';
 
+    // 1. START SIMULATION - PROCESSING
+    setIsProcessing("Verificando transferencia bancaria...");
+    
+    // AI Analysis in background
     setIsAnalyzing(true);
     const analysis = await analyzeSymptoms(symptoms);
     setAiAnalysis(analysis);
     setIsAnalyzing(false);
 
-    const newAppt: Appointment = {
-      id: Date.now().toString(),
-      patientId: currentUser!.id,
-      patientName: currentUser!.name,
-      doctorId: assignedDoctor.id,
-      doctorName: assignedDoctor.name,
-      type: selectedType,
-      price,
-      date: selectedDate,
-      timeSlot: selectedTime,
-      status: AppointmentStatus.SCHEDULED,
-      symptoms: symptoms + `\n\n[IA - Análisis Preliminar]: ${analysis}`,
-      teamsLink: "https://teams.microsoft.com/l/meetup-join/fake-link-123",
-    };
+    // 2. SIMULATE STEPS
+    setTimeout(() => {
+        setIsProcessing("Generando enlace seguro Microsoft Teams...");
+        
+        setTimeout(() => {
+            setIsProcessing("Conectando con servidores de mensajería...");
+            
+            setTimeout(() => {
+                // 3. FINISH PROCESSING & CREATE APPOINTMENT
+                const newAppt: Appointment = {
+                  id: Date.now().toString(),
+                  patientId: currentUser!.id,
+                  patientName: currentUser!.name,
+                  doctorId: assignedDoctor.id,
+                  doctorName: assignedDoctor.name,
+                  type: selectedType,
+                  price,
+                  date: selectedDate,
+                  timeSlot: selectedTime,
+                  status: AppointmentStatus.SCHEDULED,
+                  symptoms: symptoms + `\n\n[IA - Análisis Preliminar]: ${analysis}`,
+                  teamsLink: "https://teams.microsoft.com/l/meetup-join/fake-link-123",
+                };
 
-    updateAppointments([...appointments, newAppt]);
-    setBookingStep(4); 
+                updateAppointments([...appointments, newAppt]);
+                setLastBookedAppt(newAppt);
+                
+                // --- REAL EMAIL SENDING TRIGGER ---
+                sendRealEmail(newAppt);
+
+                setIsProcessing(null); // Close Overlay
+                setBookingStep(4); // Show Success Screen
+
+                // 4. TRIGGER VISUAL NOTIFICATIONS "PUM"
+                setNotification({
+                  msg: `✅ WhatsApp enviado al ${userPhone}`,
+                  type: 'success'
+                });
+
+            }, 1500); // Step 3 Delay
+        }, 1500); // Step 2 Delay
+    }, 2000); // Step 1 Delay
+  };
+  
+  // WhatsApp Link Generator Helper - UPDATED MESSAGE
+  const getWhatsAppLink = (appt: Appointment) => {
+    const phone = currentUser?.phone?.replace(/^0/, '593') || '593999999999';
+    const message = encodeURIComponent(`Cordial saludo estimado paciente ${appt.patientName},
+
+Se ha agendado exitosamente su cita en TELEMED.
+
+📅 Fecha: ${appt.date}
+⏰ Hora: ${appt.timeSlot}
+👨‍⚕️ Doctor: ${appt.doctorName}
+
+🔗 Enlace de conexión a Teams:
+${appt.teamsLink}
+
+Por favor conéctese 5 minutos antes.
+
+Atentamente,
+El Equipo de TELEMED Ecuador`);
+    return `https://wa.me/${phone}?text=${message}`;
   };
 
   // Universal Prescription Handler (Works for Dashboard & Video Call)
@@ -623,6 +890,7 @@ function App() {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col md:flex-row relative">
         <HomeChatbot />
+        {notification && <NotificationToast message={notification.msg} type={notification.type} onClose={() => setNotification(null)} />}
         {/* Left Side - Brand Info */}
         <div className="md:w-5/12 bg-medical-600 p-8 md:p-12 flex flex-col justify-between text-white relative overflow-hidden">
            <div className="z-10">
@@ -630,10 +898,15 @@ function App() {
             <p className="text-medical-100 text-lg">Tu salud al alcance de un clic. Operando exclusivamente en el Sur de Quito.</p>
           </div>
           <div className="z-10 mt-8 space-y-4">
-             <div className="p-4 bg-white/10 rounded-lg backdrop-blur-sm">
-               <h3 className="font-bold flex items-center gap-2"><i className="fas fa-file-contract"></i> Legal & Seguro</h3>
-               <p className="text-sm opacity-90 mt-1">Cumplimos con toda la normativa del MSP y Ley de Protección de Datos.</p>
-             </div>
+             <a href="https://n9.cl/5ltu52" target="_blank" rel="noreferrer" className="block p-4 bg-white/10 rounded-lg backdrop-blur-sm hover:bg-white/20 transition-all cursor-pointer group">
+               <h3 className="font-bold flex items-center gap-2">
+                 <i className="fas fa-file-contract"></i> Legal & Seguro
+                 <i className="fas fa-external-link-alt text-xs ml-auto opacity-70 group-hover:opacity-100"></i>
+               </h3>
+               <p className="text-sm opacity-90 mt-1 group-hover:underline decoration-medical-200 underline-offset-2">
+                 Cumplimos con toda la normativa del MSP y Ley de Protección de Datos.
+               </p>
+             </a>
              <div className="p-4 bg-white/10 rounded-lg backdrop-blur-sm">
                <h3 className="font-bold flex items-center gap-2"><i className="fas fa-user-md"></i> Profesionales Verificados</h3>
                <p className="text-sm opacity-90 mt-1">Médicos con registro SENESCYT validado.</p>
@@ -677,17 +950,29 @@ function App() {
                 <div className="space-y-4">
                   <div>
                     <label className="block text-sm font-medium text-slate-700 mb-1">Correo Electrónico / Usuario</label>
-                    <input type={loginRole === UserRole.ADMIN ? "text" : "email"} value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-medical-500 outline-none" placeholder={loginRole === UserRole.ADMIN ? "admin2025" : "ejemplo@correo.com"} />
+                    <input 
+                      type={loginRole === UserRole.ADMIN ? "text" : "email"} 
+                      value={loginEmail} 
+                      onChange={(e) => setLoginEmail(e.target.value)} 
+                      className="w-full px-5 py-4 bg-white text-black text-lg border-2 border-slate-200 rounded-xl focus:border-medical-500 focus:ring-0 outline-none transition-all placeholder-slate-400 shadow-sm"
+                      placeholder={loginRole === UserRole.ADMIN ? "admin2025" : "ejemplo@correo.com"} 
+                    />
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-slate-700 mb-1">Contraseña</label>
-                    <input type="password" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-medical-500 outline-none" placeholder="••••••••" />
+                    <input 
+                      type="password" 
+                      value={loginPass} 
+                      onChange={(e) => setLoginPass(e.target.value)} 
+                      className="w-full px-5 py-4 bg-white text-black text-lg border-2 border-slate-200 rounded-xl focus:border-medical-500 focus:ring-0 outline-none transition-all placeholder-slate-400 shadow-sm"
+                      placeholder="••••••••" 
+                    />
                   </div>
                   <div className="flex items-start gap-2 pt-2 bg-slate-50 p-2 rounded border border-slate-100 cursor-pointer" onClick={() => setLoginAcceptedTerms(!loginAcceptedTerms)}>
                     <input type="checkbox" checked={loginAcceptedTerms} onChange={(e) => setLoginAcceptedTerms(e.target.checked)} className="mt-1" />
                     <p className="text-xs text-slate-500 select-none">He leído y acepto los <span className="text-medical-600 font-bold">Términos y Condiciones</span> y la Política de Privacidad.</p>
                   </div>
-                  <button onClick={handleLogin} className="w-full bg-medical-600 text-white py-3 rounded-lg font-bold hover:bg-medical-700 transition shadow-lg mt-2">Ingresar</button>
+                  <button onClick={handleLogin} className="w-full bg-medical-600 text-white py-4 rounded-xl font-bold hover:bg-medical-700 transition shadow-lg mt-2 text-lg">Ingresar</button>
                 </div>
               </div>
             )}
@@ -726,23 +1011,53 @@ function App() {
                  <div className="grid md:grid-cols-2 gap-4">
                     <div className="col-span-2">
                        <label className="block text-xs font-bold text-slate-700 mb-1">Nombre Completo</label>
-                       <input type="text" value={regForm.name} onChange={e => setRegForm({...regForm, name: e.target.value})} className="w-full px-3 py-2 border rounded-lg text-sm" placeholder="Nombres y Apellidos" />
+                       <input 
+                         type="text" 
+                         value={regForm.name} 
+                         onChange={e => setRegForm({...regForm, name: e.target.value})} 
+                         className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm"
+                         placeholder="Nombres y Apellidos" 
+                       />
                     </div>
                     <div>
                        <label className="block text-xs font-bold text-slate-700 mb-1">Cédula</label>
-                       <input type="text" maxLength={10} value={regForm.cedula} onChange={e => setRegForm({...regForm, cedula: e.target.value})} className="w-full px-3 py-2 border rounded-lg text-sm" placeholder="1710..." />
+                       <input 
+                         type="text" 
+                         maxLength={10} 
+                         value={regForm.cedula} 
+                         onChange={e => setRegForm({...regForm, cedula: e.target.value})} 
+                         className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm"
+                         placeholder="1710..." 
+                       />
                     </div>
                     <div>
                        <label className="block text-xs font-bold text-slate-700 mb-1">Fecha de Nacimiento</label>
-                       <input type="date" value={regForm.birthDate} onChange={e => setRegForm({...regForm, birthDate: e.target.value})} className="w-full px-3 py-2 border rounded-lg text-sm" />
+                       <input 
+                         type="date" 
+                         value={regForm.birthDate} 
+                         onChange={e => setRegForm({...regForm, birthDate: e.target.value})} 
+                         className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm"
+                       />
                     </div>
                     <div>
                        <label className="block text-xs font-bold text-slate-700 mb-1">Teléfono</label>
-                       <input type="tel" value={regForm.phone} onChange={e => setRegForm({...regForm, phone: e.target.value})} className="w-full px-3 py-2 border rounded-lg text-sm" placeholder="099..." />
+                       <input 
+                         type="tel" 
+                         value={regForm.phone} 
+                         onChange={e => setRegForm({...regForm, phone: e.target.value})} 
+                         className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm"
+                         placeholder="099..." 
+                       />
                     </div>
                     <div>
                        <label className="block text-xs font-bold text-slate-700 mb-1">Correo Electrónico</label>
-                       <input type="email" value={regForm.email} onChange={e => setRegForm({...regForm, email: e.target.value})} className="w-full px-3 py-2 border rounded-lg text-sm" placeholder="email@ejemplo.com" />
+                       <input 
+                         type="email" 
+                         value={regForm.email} 
+                         onChange={e => setRegForm({...regForm, email: e.target.value})} 
+                         className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm"
+                         placeholder="email@ejemplo.com" 
+                       />
                     </div>
                     
                     {/* DOCTOR SPECIFIC FIELDS */}
@@ -756,7 +1071,7 @@ function App() {
                           <select 
                             value={regForm.specialty} 
                             onChange={e => setRegForm({...regForm, specialty: e.target.value})}
-                            className="w-full px-3 py-2 border rounded-lg text-sm"
+                            className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm"
                           >
                             <option value="Medicina General">Medicina General</option>
                             <option value="Cardiología">Cardiología</option>
@@ -767,20 +1082,43 @@ function App() {
                         </div>
                         <div className="col-span-2 md:col-span-1">
                            <label className="block text-xs font-bold text-slate-700 mb-1">Código SENESCYT</label>
-                           <input type="text" value={regForm.senescytCode} onChange={e => setRegForm({...regForm, senescytCode: e.target.value})} className="w-full px-3 py-2 border rounded-lg text-sm" placeholder="Ej: 1005-2021-123456" />
+                           <input 
+                             type="text" 
+                             value={regForm.senescytCode} 
+                             onChange={e => setRegForm({...regForm, senescytCode: e.target.value})} 
+                             className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm"
+                             placeholder="Ej: 1005-2021-123456" 
+                           />
                            <p className="text-[10px] text-slate-400 mt-1">Número de registro oficial de título en Ecuador.</p>
                         </div>
                         <div className="col-span-2">
                            <label className="block text-xs font-bold text-slate-700 mb-1">Certificado MSP (PDF)</label>
-                           <input type="file" accept=".pdf" onChange={e => setRegForm({...regForm, mspFile: e.target.files?.[0] || null})} className="w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-medical-50 file:text-medical-700 hover:file:bg-medical-100"/>
+                           <input 
+                             type="file" 
+                             accept=".pdf" 
+                             onChange={e => setRegForm({...regForm, mspFile: e.target.files?.[0] || null})} 
+                             className="w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-medical-50 file:text-medical-700 hover:file:bg-medical-100"
+                           />
                         </div>
                       </>
                     )}
 
                     <div className="col-span-2 border-t pt-4 mt-2">
                        <label className="block text-xs font-bold text-slate-700 mb-1">Contraseña</label>
-                       <input type="password" value={regForm.password} onChange={e => setRegForm({...regForm, password: e.target.value})} className="w-full px-3 py-2 border rounded-lg text-sm mb-2" placeholder="Crear contraseña" />
-                       <input type="password" value={regForm.confirmPassword} onChange={e => setRegForm({...regForm, confirmPassword: e.target.value})} className="w-full px-3 py-2 border rounded-lg text-sm" placeholder="Confirmar contraseña" />
+                       <input 
+                         type="password" 
+                         value={regForm.password} 
+                         onChange={e => setRegForm({...regForm, password: e.target.value})} 
+                         className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm mb-2"
+                         placeholder="Crear contraseña" 
+                       />
+                       <input 
+                         type="password" 
+                         value={regForm.confirmPassword} 
+                         onChange={e => setRegForm({...regForm, confirmPassword: e.target.value})} 
+                         className="w-full px-4 py-3 bg-white text-black text-base border border-slate-300 rounded-lg focus:ring-2 focus:ring-medical-500 outline-none shadow-sm"
+                         placeholder="Confirmar contraseña" 
+                       />
                     </div>
                  </div>
 
@@ -792,7 +1130,7 @@ function App() {
                     <button 
                       type="button"
                       onClick={() => handleRegister(authMode === 'REGISTER_PATIENT' ? UserRole.PATIENT : UserRole.DOCTOR)}
-                      className="w-full bg-slate-900 text-white py-3 rounded-lg font-bold hover:bg-slate-800 transition shadow-lg"
+                      className="w-full bg-slate-900 text-white py-4 rounded-xl font-bold hover:bg-slate-800 transition shadow-lg text-lg"
                     >
                       Registrarme como {authMode === 'REGISTER_PATIENT' ? 'Paciente' : 'Médico'}
                     </button>
@@ -810,6 +1148,9 @@ function App() {
   return (
     <div className="min-h-screen bg-slate-50 relative">
       <HomeChatbot />
+      {isProcessing && <ProcessingOverlay status={isProcessing} />}
+      {notification && <NotificationToast message={notification.msg} type={notification.type} onClose={() => setNotification(null)} />}
+      
       {/* Navbar */}
       <nav className="bg-white shadow-sm sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -929,6 +1270,44 @@ function App() {
                        </div>
                     </div>
 
+                    {/* EMAILJS CONFIGURATION SECTION (NEW) */}
+                    <div className="bg-slate-800 text-white p-6 rounded-2xl shadow-lg">
+                      <h3 className="font-bold mb-4 flex items-center gap-2"><i className="fas fa-cogs"></i> Configuración del Sistema (EmailJS)</h3>
+                      <div className="grid md:grid-cols-2 gap-8">
+                         <div>
+                            <p className="text-xs text-slate-300 mb-4">
+                              Para activar el envío real de correos, regístrese gratis en <a href="https://www.emailjs.com/" target="_blank" className="text-medical-300 underline">EmailJS</a>, cree un servicio y un template, y pegue sus credenciales aquí.
+                            </p>
+                            <div className="bg-slate-900 p-4 rounded-lg text-xs font-mono text-slate-400 space-y-1">
+                               <p className="font-bold text-slate-200 mb-2">Variables para tu Template:</p>
+                               <p>&#123;&#123;to_name&#125;&#125; <span className="opacity-50">- Nombre Paciente</span></p>
+                               <p>&#123;&#123;to_email&#125;&#125; <span className="opacity-50">- Email Paciente</span></p>
+                               <p>&#123;&#123;doctor_name&#125;&#125; <span className="opacity-50">- Nombre Médico</span></p>
+                               <p>&#123;&#123;date&#125;&#125; <span className="opacity-50">- Fecha Cita</span></p>
+                               <p>&#123;&#123;time&#125;&#125; <span className="opacity-50">- Hora</span></p>
+                               <p>&#123;&#123;link&#125;&#125; <span className="opacity-50">- Link Teams</span></p>
+                            </div>
+                         </div>
+                         <div className="space-y-3">
+                            <div>
+                               <label className="block text-xs font-bold mb-1">Service ID</label>
+                               <input type="text" className="w-full bg-slate-700 border border-slate-600 rounded px-3 py-2 text-sm text-white focus:border-medical-400 outline-none" placeholder="service_xxxx" value={emailConfig.serviceId} onChange={e => setEmailConfig({...emailConfig, serviceId: e.target.value})} />
+                            </div>
+                            <div>
+                               <label className="block text-xs font-bold mb-1">Template ID</label>
+                               <input type="text" className="w-full bg-slate-700 border border-slate-600 rounded px-3 py-2 text-sm text-white focus:border-medical-400 outline-none" placeholder="template_xxxx" value={emailConfig.templateId} onChange={e => setEmailConfig({...emailConfig, templateId: e.target.value})} />
+                            </div>
+                            <div>
+                               <label className="block text-xs font-bold mb-1">Public Key</label>
+                               <input type="text" className="w-full bg-slate-700 border border-slate-600 rounded px-3 py-2 text-sm text-white focus:border-medical-400 outline-none" placeholder="public_key_xxxx" value={emailConfig.publicKey} onChange={e => setEmailConfig({...emailConfig, publicKey: e.target.value})} />
+                            </div>
+                            <button onClick={() => saveEmailConfig(emailConfig)} className="w-full bg-medical-600 hover:bg-medical-500 text-white font-bold py-2 rounded mt-2 transition">
+                               Guardar y Activar Correos
+                            </button>
+                         </div>
+                      </div>
+                    </div>
+
                     {/* GRAPHS SECTION */}
                     <div className="grid md:grid-cols-2 gap-6">
                        {/* Revenue Distribution Chart */}
@@ -1036,6 +1415,11 @@ function App() {
         {/* ================= PATIENT DASHBOARD ================= */}
         {currentUser.role === UserRole.PATIENT && (
           <div className="space-y-12">
+            
+            {/* APPOINTMENT REMINDER BANNER */}
+            {appointments.some(a => a.patientId === currentUser.id && a.status === AppointmentStatus.SCHEDULED) && (
+               <AppointmentReminder appointment={appointments.find(a => a.patientId === currentUser.id && a.status === AppointmentStatus.SCHEDULED)!} />
+            )}
             
             {/* 1. HERO BANNER */}
             <section className="relative bg-gradient-to-r from-medical-600 to-medical-800 rounded-3xl p-8 md:p-12 text-white overflow-hidden shadow-xl">
@@ -1241,10 +1625,57 @@ function App() {
 
                       {/* Step 4: Success */}
                       {bookingStep === 4 && (
-                        <div className="text-center py-8 animate-fade-in">
-                          <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4 text-green-600 text-3xl"><i className="fas fa-check"></i></div>
-                          <h3 className="text-2xl font-bold text-slate-900 mb-2">¡Cita Confirmada!</h3>
-                          <button onClick={() => setBookingStep(1)} className="bg-medical-600 text-white px-6 py-2 rounded-lg hover:bg-medical-700">Volver al Inicio</button>
+                        <div className="text-center py-8 animate-fade-in relative">
+                          {/* Ticket Visual */}
+                          <div className="bg-white border-2 border-dashed border-slate-200 p-6 rounded-xl max-w-sm mx-auto mb-6">
+                              <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4 text-green-600 text-3xl"><i className="fas fa-check"></i></div>
+                              <h3 className="text-xl font-bold text-slate-900 mb-1">¡Cita Confirmada!</h3>
+                              <p className="text-xs text-slate-400 mb-4">COMPROBANTE ELECTRÓNICO</p>
+                              
+                              <div className="text-left space-y-2 text-sm border-t border-b border-slate-100 py-4 mb-4">
+                                <div className="flex justify-between"><span className="text-slate-500">Paciente:</span> <span className="font-bold">{currentUser?.name}</span></div>
+                                <div className="flex justify-between"><span className="text-slate-500">Fecha:</span> <span className="font-bold">{lastBookedAppt?.date}</span></div>
+                                <div className="flex justify-between"><span className="text-slate-500">Hora:</span> <span className="font-bold">{lastBookedAppt?.timeSlot}</span></div>
+                              </div>
+
+                              <div className="space-y-2">
+                                <div className="flex items-center gap-2 text-green-600 text-xs font-bold bg-green-50 p-2 rounded">
+                                  <i className="fab fa-whatsapp text-lg"></i>
+                                  <span>Notificación WhatsApp Enviada</span>
+                                  <i className="fas fa-check-circle ml-auto"></i>
+                                </div>
+                                <div className="flex items-center gap-2 text-slate-600 text-xs font-bold bg-slate-50 p-2 rounded">
+                                  <i className="fas fa-envelope text-lg"></i>
+                                  <span>Respaldo Correo Enviado</span>
+                                  <i className="fas fa-check-circle ml-auto"></i>
+                                </div>
+                              </div>
+                          </div>
+
+                          <div className="flex flex-col gap-3 justify-center items-center">
+                            {/* DOWNLOAD REAL PDF BUTTON */}
+                            {lastBookedAppt && (
+                              <button 
+                                onClick={() => generatePDFReceipt(lastBookedAppt)}
+                                className="inline-flex items-center gap-2 bg-slate-800 text-white px-6 py-3 rounded-lg font-bold hover:bg-slate-700 transition shadow-md w-full max-w-sm justify-center"
+                              >
+                                <i className="fas fa-file-pdf"></i> Descargar Comprobante PDF
+                              </button>
+                            )}
+
+                            {lastBookedAppt && (
+                              <a 
+                                href={getWhatsAppLink(lastBookedAppt)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-2 bg-[#25D366] text-white px-6 py-3 rounded-lg font-bold hover:bg-[#128C7E] transition shadow-md w-full max-w-sm justify-center"
+                              >
+                                <i className="fab fa-whatsapp text-xl"></i> Abrir WhatsApp Web
+                              </a>
+                            )}
+                          </div>
+                          
+                          <button onClick={() => setBookingStep(1)} className="text-medical-600 underline text-sm hover:text-medical-800 mt-6">Volver al Inicio</button>
                         </div>
                       )}
                     </div>
